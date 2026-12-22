@@ -27,6 +27,7 @@ constexpr DWORD kFatalWaitMs = 15000;
 
 HANDLE gFile = nullptr; // the runtime log's OS handle, shared with its CRT stream
 FlushFunction gFlush = nullptr;
+std::atomic<ClosingWriter> gClosingWriter{nullptr};
 std::atomic<bool> gStarted{false};
 wchar_t gDumpPath[kPathChars]{};
 
@@ -118,6 +119,12 @@ void Line(const wchar_t* format, ...) noexcept
     WriteLine(text, true);
 }
 
+// A closing writer's line (SetClosingWriter): stamped like every other record.
+void ClosingLine(const wchar_t* text) noexcept
+{
+    if (text) Line(L"%s", text);
+}
+
 // ---- describing addresses and stacks ----------------------------------------------------------------------------
 void Describe(ULONG64 address, wchar_t* output, size_t capacity) noexcept
 {
@@ -132,7 +139,8 @@ void Describe(ULONG64 address, wchar_t* output, size_t capacity) noexcept
             const wchar_t* slash = wcsrchr(path, L'\\');
             name = slash ? slash + 1 : path;
         }
-        swprintf_s(output, capacity, L"%s+0x%llX", name,
+        // A long module name is cut, not passed to swprintf_s: its overflow ends the process.
+        _snwprintf_s(output, capacity, _TRUNCATE, L"%s+0x%llX", name,
             static_cast<unsigned long long>(address - reinterpret_cast<ULONG64>(base)));
         return;
     }
@@ -179,7 +187,11 @@ void StackText(const ULONG64* frames, size_t count, wchar_t* output, size_t capa
     {
         wchar_t where[160];
         Describe(frames[i], where, _countof(where));
-        const int written = swprintf_s(output + used, capacity - used, L"%s%s", i ? L" < " : L"", where);
+        const wchar_t* separator = i ? L" < " : L"";
+        // Whole frames only, and only those that fit: swprintf_s ends the process (invalid parameter) when the
+        // text is longer than the room left, which long module names reach well within the 12 frames of a line.
+        if (wcslen(separator) + wcslen(where) >= capacity - used) break;
+        const int written = swprintf_s(output + used, capacity - used, L"%s%s", separator, where);
         if (written <= 0) break;
         used += static_cast<size_t>(written);
     }
@@ -963,6 +975,11 @@ void DescribeAddress(ULONG64 address, wchar_t* output, size_t capacity) noexcept
     Describe(address, output, capacity);
 }
 
+void SetClosingWriter(ClosingWriter writer) noexcept
+{
+    gClosingWriter.store(writer, std::memory_order_release);
+}
+
 // modcensus.1 (V1.7.3): the overlays, capture hooks and local proxy DLLs loaded in the process, as one line of text;
 // true when the set differs from the last call's (the caller logs it then). Several V1.7.2 reports turned on one of
 // these being present (RivaTuner under XeFG's swap-chain creation, ReShade around the provider's lists, the Steam
@@ -1015,6 +1032,7 @@ void OnProcessDetach(bool processTerminating) noexcept
 {
     if (!gStarted.load(std::memory_order_acquire) || !gFile) return;
     if (gFlush) gFlush(&WriteRaw);
+    if (const ClosingWriter writer = gClosingWriter.load(std::memory_order_acquire)) writer(&ClosingLine);
     Line(L"Session end: %s after %.1f s, on thread %lu%s", processTerminating
             ? L"process exit (ExitProcess, or main returned)" : L"backend module unloaded", ProcessSeconds(),
         GetCurrentThreadId(), gFatalClaimed.load(std::memory_order_acquire)
